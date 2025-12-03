@@ -34,6 +34,15 @@
 #include <wlr/types/wlr_linux_dmabuf_v1.h>
 #include <wlr/types/wlr_drm.h>
 
+struct tinywl_client_surface
+{
+	void *pixels;
+	uint32_t width;
+	uint32_t height;
+	uint32_t stride;
+
+};
+
 struct tinywl_surface
 {
 	struct wlr_surface *wlr_surface;
@@ -49,6 +58,12 @@ struct tinywl_surface
 	struct wl_listener destroy;
 	struct wl_listener commit;
 	struct wl_listener layer_feedback;
+
+	/** szz */
+	struct wl_listener xdg_destroy;
+	struct wl_listener xdg_commit;
+	struct wlr_xdg_surface *xdg;
+	struct tinywl_client_surface client_surface;
 };
 
 /* For brevity's sake, struct members are annotated where they are used. */
@@ -101,8 +116,7 @@ struct tinywl_server
 	struct wl_listener new_surface;
 	struct wlr_compositor *compositor;
 	struct wlr_linux_dmabuf_v1 *linux_dmabuf_v1;
-
-
+	struct wl_listener new_xdg_surface;
 };
 
 struct tinywl_output
@@ -113,7 +127,7 @@ struct tinywl_output
 	struct wl_listener frame;
 	struct wl_listener request_state;
 	struct wl_listener destroy;
-	struct wl_list surfaces; //tinywl_surface
+	struct wl_list surfaces; // tinywl_surface
 };
 
 struct tinywl_toplevel
@@ -130,6 +144,9 @@ struct tinywl_toplevel
 	struct wl_listener request_resize;
 	struct wl_listener request_maximize;
 	struct wl_listener request_fullscreen;
+
+	/*szz*/
+	struct wlr_surface *surface;
 };
 
 struct tinywl_popup
@@ -658,15 +675,13 @@ static void server_cursor_frame(struct wl_listener *listener, void *data)
  * Loads an image from a file and creates a wlr_texture.
  * Returns the new texture wlr_texture pointer on success, or NULL on failure.
  */
-struct wlr_texture *load_image_texture(
+struct wlr_texture *loadImageTexture(
 	struct wlr_renderer *renderer,
 	const char *filepath)
 {
 	VipsImage *image = NULL, *rgba_image = NULL, *rgb_image = NULL;
 	void *pixel_data = NULL;
 	int width, height, stride;
-
-	int permutation_map[] = {3, 2, 1, 0};
 
 	image = vips_image_new_from_file(filepath, NULL);
 	if (!image)
@@ -736,37 +751,163 @@ error_cleanup:
 	return NULL;
 }
 
-static void output_frame(struct wl_listener *listener, void *data) {
+static uint8_t *rgbaToBgra(uint8_t *pixels, size_t size)
+{
+	uint8_t *aux = malloc(size);
 
-	wlr_log(WLR_INFO, "Output frame");
+	for (int index = 0; index < size; index += 4)
+	{
+		unsigned char R = pixels[index + 0];
+		unsigned char G = pixels[index + 1];
+		unsigned char B = pixels[index + 2];
+		unsigned char A = pixels[index + 3];
 
+		// Rewrite in ABGR order (for DRM_FORMAT_ABGR8888)
+		aux[index + 0] = B;
+		aux[index + 1] = G;
+		aux[index + 2] = R;
+		aux[index + 3] = A;
+	}
+
+	return aux;
+}
+
+static VipsImage *vipsInvert(VipsImage *img)
+{
+
+	VipsImage *no_alpha = NULL;
+	if (vips_extract_band(img, &no_alpha, 0, "n", 3, NULL))
+	{
+		wlr_log(WLR_ERROR, "Unable to remove alpha");
+		goto error_cleanup;
+	}
+
+	VipsImage *rgb_inv;
+	if (vips_invert(no_alpha, &rgb_inv, NULL))
+	{
+		wlr_log(WLR_ERROR, "Unable to invert image");
+		goto error_cleanup;
+	}
+
+	VipsImage *alpha;
+	if (vips_addalpha(rgb_inv, &alpha, NULL))
+	{
+		wlr_log(WLR_ERROR, "Unable to add alpha");
+		goto error_cleanup;
+	}
+
+	return alpha;
+
+error_cleanup:
+	if (no_alpha)
+		g_object_unref(no_alpha);
+	if (rgb_inv)
+		g_object_unref(no_alpha);
+	if (alpha)
+		g_object_unref(alpha);
+	return NULL;
+}
+
+static VipsImage *vipsImageFromPixels(struct tinywl_client_surface *client_surface)
+{
+
+	return vips_image_new_from_memory(
+		client_surface->pixels,
+		client_surface->stride * client_surface->height,
+		client_surface->width,
+		client_surface->height,
+		4,
+		VIPS_FORMAT_UCHAR);
+}
+
+static struct wlr_texture *textureFromPixels(
+	struct wlr_renderer *renderer,
+	struct tinywl_client_surface *client_surface)
+{
+
+	VipsImage *colorspace = NULL;
+	VipsImage *original = vipsImageFromPixels(client_surface);
+
+	if (!original)
+	{
+		wlr_log(WLR_ERROR, "textureFromPixels: vipsImageFromPixels failed");
+		goto error_cleanup;
+	}
+
+	VipsImage *inverted = vipsInvert(original);
+
+	if (!inverted)
+	{
+		wlr_log(WLR_ERROR, "textureFromPixels: vipsInvert failed");
+		goto error_cleanup;
+	}
+
+	const void *data = vips_image_get_data(inverted);
+
+	if (data == NULL)
+	{
+		wlr_log(WLR_ERROR, "Unable to get image data");
+		goto error_cleanup;
+	}
+
+	struct wlr_texture *texture = wlr_texture_from_pixels(
+		renderer,
+		DRM_FORMAT_ABGR8888, // Format of your CPU data
+		client_surface->stride,
+		client_surface->width,
+		client_surface->height,
+		rgbaToBgra((uint8_t *)data, client_surface->stride * client_surface->height));
+
+	if (!texture)
+	{
+		wlr_log(WLR_ERROR, "Unable to create texture");
+		goto error_cleanup;
+	}
+
+	g_object_unref(original);
+	g_object_unref(inverted);
+
+	return texture;
+
+error_cleanup:
+	if (original)
+		g_object_unref(original);
+	if (inverted)
+		g_object_unref(inverted);
+	return NULL;
+}
+static void output_frame(struct wl_listener *listener, void *data)
+{
 	struct tinywl_output *output = wl_container_of(listener, output, frame);
-
 	struct wl_array layers_arr = {0};
-	struct tinywl_surface *output_surface;
-	wl_list_for_each(output_surface, &output->surfaces, link) {
 
+	// wlr_log(WLR_INFO, "Output surfaces: %d", wl_list_length(&output->surfaces));
+
+	struct tinywl_surface *output_surface;
+	wl_list_for_each(output_surface, &output->surfaces, link)
+	{
 		struct wlr_output_layer_state *layer_state =
 			wl_array_add(&layers_arr, sizeof(*layer_state));
 
-		*layer_state = (struct wlr_output_layer_state) {
+		*layer_state = (struct wlr_output_layer_state){
 			.layer = output_surface->layer,
-			.buffer = output_surface->buffer, //NULL
+			.buffer = output_surface->buffer, // NULL
 			.dst_box = {
 				.x = output_surface->x,
 				.y = output_surface->y,
 				.width = output_surface->wlr_surface->current.width,
 				.height = output_surface->wlr_surface->current.height,
 			},
-		};		
+		};
 	}
 
 	struct wlr_output_state output_state;
 	wlr_output_state_init(&output_state);
 	wlr_output_state_set_layers(&output_state, layers_arr.data,
-		layers_arr.size / sizeof(struct wlr_output_layer_state));
+								layers_arr.size / sizeof(struct wlr_output_layer_state));
 
-	if (!wlr_output_test_state(output->wlr_output, &output_state)) {
+	if (!wlr_output_test_state(output->wlr_output, &output_state))
+	{
 		wlr_log(WLR_ERROR, "wlr_output_test_state() failed");
 		return;
 	}
@@ -782,8 +923,7 @@ static void output_frame(struct wl_listener *listener, void *data) {
 			.x = 0,
 			.y = 0,
 			.height = output->wlr_output->height,
-			.width = output->wlr_output->width
-		},
+			.width = output->wlr_output->width},
 		.src_box = {
 			.x = 0,
 			.y = 0,
@@ -796,37 +936,43 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	};
 
 	wlr_render_pass_add_texture(pass, &text_opts);
-	
-	// wlr_render_pass_add_rect(pass, &(struct wlr_render_rect_options){
-	// 	.box = { .width = width, .height = height },
-	// 	.color = { 0.3, 0.3, 0.3, 1 },
-	// });
 
 	size_t i = 0;
 	struct wlr_output_layer_state *layers = layers_arr.data;
-	wl_list_for_each(output_surface, &output->surfaces, link) {
+	wl_list_for_each(output_surface, &output->surfaces, link)
+	{
 		struct wlr_surface *wlr_surface = output_surface->wlr_surface;
 
 		output_surface->layer_accepted = layers[i].accepted;
 		i++;
 
-		if (wlr_surface->buffer == NULL || output_surface->layer_accepted) {
-			wlr_log(WLR_INFO, "NULL buffer or accepted layer");
+		if (wlr_surface->buffer == NULL || output_surface->layer_accepted)
+		{
 			continue;
 		}
 
-		struct wlr_texture *texture = wlr_surface_get_texture(wlr_surface);
-		if (texture == NULL) {
-			wlr_log(WLR_INFO, "NULL texture");
+		struct wlr_texture *texture = NULL;
+		if (output_surface->client_surface.pixels)
+		{
+			texture = textureFromPixels(
+				output_surface->server->renderer,
+				&output_surface->client_surface);
+		}
+		else
+		{
+			texture = wlr_surface_get_texture(wlr_surface);
+		}
+
+		if (texture == NULL)
+		{
 			continue;
 		}
 
-		wlr_log(WLR_INFO, "Adding texture: %s", output->wlr_output->name);
-
-		wlr_render_pass_add_texture(pass, &(struct wlr_render_texture_options){
-			.texture = texture,
-			.dst_box = { .x = output_surface->x, .y = output_surface->y },
-		});
+		wlr_render_pass_add_texture(pass,
+									&(struct wlr_render_texture_options){
+										.texture = texture,
+										.dst_box = {.x = output_surface->x, .y = output_surface->y},
+									});
 	}
 
 	wlr_render_pass_submit(pass);
@@ -837,24 +983,28 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	struct timespec now;
 	clock_gettime(CLOCK_MONOTONIC, &now);
 
-	wl_list_for_each(output_surface, &output->surfaces, link) {
+	wl_list_for_each(output_surface, &output->surfaces, link)
+	{
 		wlr_surface_send_frame_done(output_surface->wlr_surface, &now);
 
-		if (output_surface->wlr_surface->buffer == NULL) {
+		if (output_surface->wlr_surface->buffer == NULL)
+		{
 			continue;
 		}
 
 		if ((output_surface->first_commit ||
-				!output_surface->prev_layer_accepted) &&
-				output_surface->layer_accepted) {
+			 !output_surface->prev_layer_accepted) &&
+			output_surface->layer_accepted)
+		{
 			wlr_log(WLR_INFO, "Scanning out wlr_surface %p on output '%s'",
-				output_surface->wlr_surface, output->wlr_output->name);
+					output_surface->wlr_surface, output->wlr_output->name);
 		}
 		if ((output_surface->first_commit ||
-				output_surface->prev_layer_accepted) &&
-				!output_surface->layer_accepted) {
+			 output_surface->prev_layer_accepted) &&
+			!output_surface->layer_accepted)
+		{
 			wlr_log(WLR_INFO, "Cannot scan out wlr_surface %p on output '%s'",
-				output_surface->wlr_surface, output->wlr_output->name);
+					output_surface->wlr_surface, output->wlr_output->name);
 		}
 		output_surface->prev_layer_accepted = output_surface->layer_accepted;
 		output_surface->first_commit = false;
@@ -997,8 +1147,10 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data)
 		 * reply with a configure so the client can map the surface. tinywl
 		 * configures the xdg_toplevel with 0,0 size to let the client pick the
 		 * dimensions itself. */
-		wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, 0, 0);
+		wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, 500, 500);
 	}
+
+	/** Modify surface here? */
 }
 
 static void xdg_toplevel_destroy(struct wl_listener *listener, void *data)
@@ -1227,19 +1379,53 @@ static void surface_handle_commit(struct wl_listener *listener, void *data)
 
 	struct wlr_xdg_toplevel *xdg_toplevel =
 		wlr_xdg_toplevel_try_from_wlr_surface(output_surface->wlr_surface);
-	if (xdg_toplevel != NULL && xdg_toplevel->base->initial_commit) {
+	if (xdg_toplevel != NULL && xdg_toplevel->base->initial_commit)
+	{
 		wlr_xdg_toplevel_set_size(xdg_toplevel, 0, 0);
 	}
 
 	struct wlr_buffer *buffer = NULL;
-	if (output_surface->wlr_surface->buffer != NULL) {
+	if (output_surface->wlr_surface->buffer != NULL)
+	{
 		buffer = wlr_buffer_lock(&output_surface->wlr_surface->buffer->base);
+
+		struct wlr_texture *texture = wlr_texture_from_buffer(output_surface->server->renderer, buffer);
+		if (!texture)
+		{
+			wlr_log(WLR_ERROR, "Cannot create texture from buffer");
+			return;
+		}
+
+		void *pixels = malloc((texture->width * 4) * texture->height);
+
+		const struct wlr_texture_read_pixels_options options = {
+			.data = pixels,
+			.format = DRM_FORMAT_ARGB8888,
+			.stride = texture->width * 4};
+
+		bool ok = wlr_texture_read_pixels(texture, &options);
+		if (!ok)
+		{
+			wlr_log(WLR_ERROR, "No pixels");
+			return;
+		}
+
+		if (output_surface->client_surface.pixels)
+		{
+			wlr_log(WLR_INFO, "Freeing pixels");
+			free(output_surface->client_surface.pixels);
+		}
+
+		output_surface->client_surface = (struct tinywl_client_surface){
+			.height = texture->height,
+			.width = texture->width,
+			.stride = texture->width * 4,
+			.pixels = pixels};
 	}
 
 	wlr_buffer_unlock(output_surface->buffer);
 	output_surface->buffer = buffer;
 }
-
 
 static void surface_handle_destroy(struct wl_listener *listener, void *data)
 {
@@ -1257,9 +1443,8 @@ static void surface_handle_destroy(struct wl_listener *listener, void *data)
 	free(output_surface);
 }
 
-
 static void surface_handle_layer_feedback(struct wl_listener *listener,
-												 void *data)
+										  void *data)
 {
 	wlr_log(WLR_INFO, "Layer feedback");
 
@@ -1373,13 +1558,14 @@ int main(int argc, char *argv[])
 	wlr_renderer_init_wl_display(server.renderer, server.wl_display);
 	wlr_renderer_init_wl_shm(server.renderer, server.wl_display);
 
-	if (wlr_renderer_get_texture_formats(server.renderer, WLR_BUFFER_CAP_DMABUF) != NULL) {
+	if (wlr_renderer_get_texture_formats(server.renderer, WLR_BUFFER_CAP_DMABUF) != NULL)
+	{
 		wlr_drm_create(server.wl_display, server.renderer);
 		server.linux_dmabuf_v1 = wlr_linux_dmabuf_v1_create_with_renderer(
 			server.wl_display, 4, server.renderer);
 	}
 
-	server.background_texture = load_image_texture(server.renderer, "giraffe.png");
+	server.background_texture = loadImageTexture(server.renderer, "giraffe.png");
 	if (!server.background_texture)
 	{
 		wlr_log(WLR_ERROR, "Failed to load background texture");
@@ -1447,7 +1633,6 @@ int main(int argc, char *argv[])
 	wl_signal_add(&server.xdg_shell->events.new_toplevel, &server.new_xdg_toplevel);
 	server.new_xdg_popup.notify = server_new_xdg_popup;
 	wl_signal_add(&server.xdg_shell->events.new_popup, &server.new_xdg_popup);
-
 	/*
 	 * Creates a cursor, which is a wlroots utility for tracking the cursor
 	 * image shown on screen.
